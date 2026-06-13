@@ -40,6 +40,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   String? _myDeviceId;
   bool _isInitialized = false;
   LocalMessage? _replyingTo;
+  LocalConversation? _conversation;
+  bool _isSaved = true;
+  bool _isSpam = false;
 
   @override
   void initState() {
@@ -56,6 +59,15 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
     final prefs = await SharedPreferences.getInstance();
     _myDeviceId = prefs.getString('chatizy_device_id');
+
+    final conv = await widget.db.getConversation(widget.conversationId);
+    if (conv != null) {
+      final savedPeerIds = prefs.getStringList('saved_contact_peer_ids') ?? ['saurabh-user-id'];
+      final spamIds = prefs.getStringList('spam_conversation_ids') ?? [];
+      _conversation = conv;
+      _isSaved = savedPeerIds.contains(conv.peerUserId);
+      _isSpam = spamIds.contains(conv.id);
+    }
 
     // Mark conversation as read
     await widget.db.resetUnreadCount(widget.conversationId);
@@ -339,40 +351,35 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
                       final messageMap = {for (var m in messages) m.id: m};
 
+                      final showUnknownSender = !_isSaved && _conversation != null;
+                      final extraCount = (widget.peerName == 'Saurabh' ? 1 : 0) + (showUnknownSender ? 1 : 0);
+
                       return ListView.builder(
                         controller: _scrollController,
                         padding: const EdgeInsets.symmetric(vertical: 8),
-                        itemCount: messages.length + (widget.peerName == 'Saurabh' ? 1 : 0),
+                        itemCount: messages.length + extraCount,
                         itemBuilder: (context, index) {
+                          int msgIndexOffset = 0;
+                          
                           if (widget.peerName == 'Saurabh') {
                             if (index == 0) {
                               return _buildInviteBanner();
                             }
-                            final msg = messages[index - 1];
-                            final parentMsg = msg.parentMessageId != null ? messageMap[msg.parentMessageId] : null;
-                            return MessageBubble(
-                              message: msg,
-                              parentMessage: parentMsg,
-                              onReply: () {
-                                setState(() {
-                                  _replyingTo = msg;
-                                });
-                              },
-                              onParentMessageTap: msg.parentMessageId == null ? null : () {
-                                final parentIndex = messages.indexWhere((m) => m.id == msg.parentMessageId);
-                                if (parentIndex != -1) {
-                                  final targetIndex = parentIndex + 1;
-                                  final offset = targetIndex * 75.0;
-                                  _scrollController.animateTo(
-                                    offset.clamp(0.0, _scrollController.position.maxScrollExtent),
-                                    duration: const Duration(milliseconds: 300),
-                                    curve: Curves.easeInOut,
-                                  );
-                                }
-                              },
-                            );
+                            msgIndexOffset++;
                           }
-                          final msg = messages[index];
+                          
+                          if (showUnknownSender) {
+                            if (index == msgIndexOffset) {
+                              return _buildUnknownSenderBanner(_conversation!);
+                            }
+                            msgIndexOffset++;
+                          }
+
+                          if (index < msgIndexOffset) {
+                            return const SizedBox.shrink();
+                          }
+
+                          final msg = messages[index - msgIndexOffset];
                           final parentMsg = msg.parentMessageId != null ? messageMap[msg.parentMessageId] : null;
                           return MessageBubble(
                             message: msg,
@@ -385,7 +392,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                             onParentMessageTap: msg.parentMessageId == null ? null : () {
                               final parentIndex = messages.indexWhere((m) => m.id == msg.parentMessageId);
                               if (parentIndex != -1) {
-                                final offset = parentIndex * 75.0;
+                                final targetIndex = parentIndex + msgIndexOffset;
+                                final offset = targetIndex * 75.0;
                                 _scrollController.animateTo(
                                   offset.clamp(0.0, _scrollController.position.maxScrollExtent),
                                   duration: const Duration(milliseconds: 300),
@@ -565,6 +573,117 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildUnknownSenderBanner(LocalConversation conv) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0x1F000000), width: 0.5),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.04),
+            blurRadius: 4,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                CupertinoIcons.person_crop_circle_badge_exclam,
+                color: Color(0xFFFF9500),
+                size: 22,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  '${widget.peerName} is not in your contacts',
+                  style: const TextStyle(
+                    color: Colors.black,
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              GestureDetector(
+                onTap: () async {
+                  final prefs = await SharedPreferences.getInstance();
+                  final spamIds = prefs.getStringList('spam_conversation_ids') ?? [];
+                  if (!spamIds.contains(widget.conversationId)) {
+                    spamIds.add(widget.conversationId);
+                    await prefs.setStringList('spam_conversation_ids', spamIds);
+                  }
+                  setState(() {
+                    _isSpam = true;
+                  });
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Marked as Spam'),
+                        backgroundColor: Color(0xFFFF3B30),
+                      ),
+                    );
+                    Navigator.pop(context);
+                  }
+                },
+                child: const Text(
+                  'Mark as Spam',
+                  style: TextStyle(
+                    color: Color(0xFFFF3B30),
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 24),
+              GestureDetector(
+                onTap: () async {
+                  final prefs = await SharedPreferences.getInstance();
+                  final savedPeerIds = prefs.getStringList('saved_contact_peer_ids') ?? ['saurabh-user-id'];
+                  if (!savedPeerIds.contains(conv.peerUserId)) {
+                    savedPeerIds.add(conv.peerUserId);
+                    await prefs.setStringList('saved_contact_peer_ids', savedPeerIds);
+                  }
+                  setState(() {
+                    _isSaved = true;
+                  });
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Added to Contacts!'),
+                        backgroundColor: Color(0xFF007AFF),
+                      ),
+                    );
+                  }
+                },
+                child: const Text(
+                  'Add to Contacts',
+                  style: TextStyle(
+                    color: Color(0xFF007AFF),
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

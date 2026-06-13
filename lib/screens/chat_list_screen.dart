@@ -6,6 +6,7 @@
 
 import 'dart:async';
 import 'dart:ui';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:drift/drift.dart' show Value;
@@ -56,6 +57,10 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
   bool _isPinMode = false;
   List<String> _pinnedConversationIds = [];
 
+  Set<String> _savedContactPeerIds = {};
+  Set<String> _spamConversationIds = {};
+  Map<String, String> _deletedConversationTimestamps = {};
+
   bool _isBusinessConversation(String name) {
     final cleanName = name.replaceAll(RegExp(r'[^a-zA-Z]'), '');
     if (cleanName.isEmpty) return false;
@@ -78,6 +83,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
     await _loadDeviceInfo();
     await _loadMyProfile();
     await _loadPins();
+    await _loadFilters();
 
     // Auto-register device if not yet registered
     if (!_deviceRegistered) {
@@ -90,6 +96,13 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
     // Seed Saurabh conversation locally for visual demonstration matching screenshot
     await _seedSaurabhConversation();
 
+    if (!_savedContactPeerIds.contains('saurabh-user-id')) {
+      setState(() {
+        _savedContactPeerIds.add('saurabh-user-id');
+      });
+      await _saveFilters();
+    }
+
     // Start realtime subscription
     if (_deviceId.isNotEmpty) {
       _realtimeService = RealtimeService(_messageService, widget.db, _deviceId);
@@ -101,6 +114,102 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
       // Catch up any pending messages
       await _messageService.catchUp(_deviceId);
     }
+  }
+
+  Future<void> _loadFilters() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getStringList('saved_contact_peer_ids');
+    final spam = prefs.getStringList('spam_conversation_ids');
+    final deleted = prefs.getString('deleted_conversations_timestamps') ?? '{}';
+    
+    setState(() {
+      if (saved != null) {
+        _savedContactPeerIds = saved.toSet();
+      } else {
+        _savedContactPeerIds = {'saurabh-user-id'};
+      }
+      _spamConversationIds = (spam ?? []).toSet();
+      _deletedConversationTimestamps = Map<String, String>.from(jsonDecode(deleted));
+    });
+    
+    await _cleanupOldDeletedConversations();
+  }
+
+  Future<void> _saveFilters() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('saved_contact_peer_ids', _savedContactPeerIds.toList());
+    await prefs.setStringList('spam_conversation_ids', _spamConversationIds.toList());
+    await prefs.setString('deleted_conversations_timestamps', jsonEncode(_deletedConversationTimestamps));
+  }
+
+  Future<void> _cleanupOldDeletedConversations() async {
+    final now = DateTime.now();
+    final toDelete = <String>[];
+    _deletedConversationTimestamps.forEach((id, timeStr) {
+      try {
+        final time = DateTime.parse(timeStr);
+        if (now.difference(time).inDays >= 30) {
+          toDelete.add(id);
+        }
+      } catch (_) {}
+    });
+    
+    if (toDelete.isNotEmpty) {
+      for (final id in toDelete) {
+        _deletedConversationTimestamps.remove(id);
+        await widget.db.transaction(() async {
+          await (widget.db.delete(widget.db.localMessages)
+                ..where((m) => m.conversationId.equals(id)))
+              .go();
+          await (widget.db.delete(widget.db.localConversations)
+                ..where((c) => c.id.equals(id)))
+              .go();
+        });
+      }
+      await _saveFilters();
+    }
+  }
+
+  bool _isSpamConversation(LocalConversation c) {
+    if (_spamConversationIds.contains(c.id)) return true;
+    final text = (c.lastMessage ?? '').toLowerCase();
+    final keywords = [
+      'lottery', 'jackpot', 'congratulations', 'claim', 'prize', 'invest', 'crypto',
+      'earn money', 'work from home', 'click here', 'verify your account', 'casino',
+      'inheritance', 'millions', 'wealth', 'loan', 'credit card', 'debt', 'urgent',
+      'get rich', 'rich', 'click link', 'free cash'
+    ];
+    return keywords.any((k) => text.contains(k));
+  }
+
+  bool _isTransactionConversation(LocalConversation c) {
+    final text = (c.lastMessage ?? '').toLowerCase();
+    final keywords = [
+      'otp', 'passcode', 'transaction', 'bank', 'account', 'credited', 'debited',
+      'rs.', 'usd', 'inr', 'paid', 'amount', 'spent', 'received', 'sent', 'transfer',
+      'billing', 'invoice', 'order', 'receipt', 'purchased', 'payment', 'rs'
+    ];
+    return keywords.any((k) => text.contains(k));
+  }
+
+  bool _isPromotionalConversation(LocalConversation c) {
+    final text = (c.lastMessage ?? '').toLowerCase();
+    final keywords = [
+      'offer', 'promo', 'discount', 'coupon', 'sale', 'deal', 'off', 'free', 'ad',
+      'subscribe', 'unsubscribe', 'win', 'marketing', 'shop', 'buy', 'gift', 'reward',
+      'cashback', 'save', 'exclusive', 'limited time', 'limited-time'
+    ];
+    return keywords.any((k) => text.contains(k));
+  }
+
+  String? _getTransactionsSubtitle(List<LocalConversation> conversations) {
+    final unread = conversations.where((c) => c.unreadCount > 0 && !_deletedConversationTimestamps.containsKey(c.id) && !_isSpamConversation(c) && _isTransactionConversation(c)).length;
+    return unread > 0 ? '$unread New' : null;
+  }
+
+  String? _getPromotionsSubtitle(List<LocalConversation> conversations) {
+    final unread = conversations.where((c) => c.unreadCount > 0 && !_deletedConversationTimestamps.containsKey(c.id) && !_isSpamConversation(c) && !_isTransactionConversation(c) && _isPromotionalConversation(c)).length;
+    return unread > 0 ? '$unread New' : null;
   }
 
   Future<void> _loadPins() async {
@@ -492,20 +601,29 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
 
   void _confirmDeleteSelected() {
     if (_selectedConversationIds.isEmpty) return;
+    final isDeletedCategory = _selectedCategory == 'deleted';
 
     showCupertinoModalPopup(
       context: context,
       builder: (BuildContext context) => CupertinoActionSheet(
-        title: Text('Delete ${_selectedConversationIds.length} Conversation${_selectedConversationIds.length > 1 ? 's' : ''}?'),
-        message: const Text('This will delete all messages in these conversations. This action cannot be undone.'),
+        title: Text(isDeletedCategory 
+            ? "Delete ${_selectedConversationIds.length} Conversation${_selectedConversationIds.length > 1 ? 's' : ''} Permanently?"
+            : "Delete ${_selectedConversationIds.length} Conversation${_selectedConversationIds.length > 1 ? 's' : ''}?"),
+        message: Text(isDeletedCategory 
+            ? "This will permanently delete all messages and conversations from the database. This action cannot be undone."
+            : "This will move these conversations to Recently Deleted."),
         actions: [
           CupertinoActionSheetAction(
             isDestructiveAction: true,
             onPressed: () async {
               Navigator.pop(context);
-              await _deleteSelectedConversations();
+              if (isDeletedCategory) {
+                await _deleteSelectedConversationsPermanently();
+              } else {
+                await _deleteSelectedConversations();
+              }
             },
-            child: const Text('Delete'),
+            child: Text(isDeletedCategory ? 'Delete Permanently' : 'Delete'),
           ),
         ],
         cancelButton: CupertinoActionSheetAction(
@@ -518,29 +636,42 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
     );
   }
 
-  Future<void> _deleteSelectedConversations() async {
+  Future<void> _deleteSelectedConversationsPermanently() async {
     for (final id in _selectedConversationIds) {
       await widget.db.transaction(() async {
-        // Delete messages in conversation
         await (widget.db.delete(widget.db.localMessages)
               ..where((m) => m.conversationId.equals(id)))
             .go();
-        // Delete conversation itself
         await (widget.db.delete(widget.db.localConversations)
               ..where((c) => c.id.equals(id)))
             .go();
       });
+      _deletedConversationTimestamps.remove(id);
     }
     setState(() {
       _selectedConversationIds.clear();
       _isSelectionMode = false;
     });
+    await _saveFilters();
+  }
+
+  Future<void> _deleteSelectedConversations() async {
+    final nowStr = DateTime.now().toIso8601String();
+    setState(() {
+      for (final id in _selectedConversationIds) {
+        _deletedConversationTimestamps[id] = nowStr;
+      }
+      _selectedConversationIds.clear();
+      _isSelectionMode = false;
+    });
+    await _saveFilters();
   }
 
   Widget _buildSelectionBottomBar() {
     final hasSelection = _selectedConversationIds.isNotEmpty;
     final greyColor = const Color(0xFF8E8E93);
     final redColor = const Color(0xFFFF3B30);
+    final isDeletedCategory = _selectedCategory == 'deleted';
 
     return Container(
       decoration: const BoxDecoration(
@@ -556,20 +687,38 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          // Read / Read All Pill Button
+          // Left Action Button (Read/Read All OR Recover/Recover All)
           GestureDetector(
             onTap: () async {
-              if (hasSelection) {
-                await _markSelectedAsRead();
-              } else {
-                // Mark all conversations as read
-                final conversations = await widget.db.getConversations();
-                for (final conv in conversations) {
-                  await widget.db.resetUnreadCount(conv.id);
+              if (isDeletedCategory) {
+                if (hasSelection) {
+                  setState(() {
+                    for (final id in _selectedConversationIds) {
+                      _deletedConversationTimestamps.remove(id);
+                    }
+                    _selectedConversationIds.clear();
+                    _isSelectionMode = false;
+                  });
+                  await _saveFilters();
+                } else {
+                  setState(() {
+                    _deletedConversationTimestamps.clear();
+                    _isSelectionMode = false;
+                  });
+                  await _saveFilters();
                 }
-                setState(() {
-                  _isSelectionMode = false;
-                });
+              } else {
+                if (hasSelection) {
+                  await _markSelectedAsRead();
+                } else {
+                  final conversations = await widget.db.getConversations();
+                  for (final conv in conversations) {
+                    await widget.db.resetUnreadCount(conv.id);
+                  }
+                  setState(() {
+                    _isSelectionMode = false;
+                  });
+                }
               }
             },
             child: Container(
@@ -587,7 +736,9 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                 ],
               ),
               child: Text(
-                hasSelection ? 'Read' : 'Read All',
+                isDeletedCategory 
+                    ? (hasSelection ? 'Recover' : 'Recover All')
+                    : (hasSelection ? 'Read' : 'Read All'),
                 style: const TextStyle(
                   color: Colors.black,
                   fontWeight: FontWeight.w600,
@@ -617,7 +768,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
               ),
               child: Center(
                 child: Icon(
-                  Icons.delete_outline_rounded,
+                  isDeletedCategory ? Icons.delete_forever_rounded : Icons.delete_outline_rounded,
                   color: hasSelection ? redColor : greyColor,
                   size: 24,
                 ),
@@ -670,7 +821,22 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                 CurvedAnimation(parent: animation1, curve: Curves.easeOutQuad),
               ),
               alignment: Alignment.topRight,
-              child: _buildPopoverMenu(context),
+              child: StatefulBuilder(
+                builder: (context, setDialogState) {
+                  return StreamBuilder<List<LocalConversation>>(
+                    stream: _conversationService.watchConversations(),
+                    builder: (context, snapshot) {
+                      final conversations = snapshot.data ?? [];
+                      return _buildPopoverMenu(context, conversations, (cat) {
+                        setState(() {
+                          _selectedCategory = cat;
+                        });
+                        setDialogState(() {});
+                      });
+                    },
+                  );
+                },
+              ),
             ),
           ),
         );
@@ -678,7 +844,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
     );
   }
 
-  Widget _buildPopoverMenu(BuildContext context) {
+  Widget _buildPopoverMenu(BuildContext context, List<LocalConversation> conversations, ValueChanged<String> onSelected) {
     final activeColor = const Color(0xFF007AFF);
     final blackColor = Colors.black87;
 
@@ -719,9 +885,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                     title: 'Messages',
                     isSelected: _selectedCategory == 'all',
                     onTap: () {
-                      setState(() {
-                        _selectedCategory = 'all';
-                      });
+                      onSelected('all');
                     },
                   ),
                   const Divider(height: 0.5, thickness: 0.5, color: Color(0x1C000000)),
@@ -736,9 +900,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                     title: 'Unknown Senders',
                     isSelected: _selectedCategory == 'unknown',
                     onTap: () {
-                      setState(() {
-                        _selectedCategory = 'unknown';
-                      });
+                      onSelected('unknown');
                     },
                   ),
                   const Divider(height: 0.5, thickness: 0.5, color: Color(0x1C000000)),
@@ -751,13 +913,11 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                       size: 20,
                     ),
                     title: 'Transactions',
-                    subtitle: 'Orders',
+                    subtitle: _getTransactionsSubtitle(conversations),
                     isSelected: _selectedCategory == 'transactions',
                     trailing: const Icon(Icons.chevron_right, color: Colors.grey, size: 16),
                     onTap: () {
-                      setState(() {
-                        _selectedCategory = 'transactions';
-                      });
+                      onSelected('transactions');
                     },
                   ),
                   const Divider(height: 0.5, thickness: 0.5, color: Color(0x1C000000)),
@@ -770,12 +930,10 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                       size: 20,
                     ),
                     title: 'Promotions',
-                    subtitle: '1 New',
+                    subtitle: _getPromotionsSubtitle(conversations),
                     isSelected: _selectedCategory == 'promotions',
                     onTap: () {
-                      setState(() {
-                        _selectedCategory = 'promotions';
-                      });
+                      onSelected('promotions');
                     },
                   ),
                   const Divider(height: 0.5, thickness: 0.5, color: Color(0x1C000000)),
@@ -783,16 +941,14 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                   // Spam
                   PopoverMenuItem(
                     icon: Icon(
-                      Icons.delete_outline_rounded,
+                      Icons.warning_amber_rounded,
                       color: _selectedCategory == 'spam' ? activeColor : blackColor,
                       size: 20,
                     ),
                     title: 'Spam',
                     isSelected: _selectedCategory == 'spam',
                     onTap: () {
-                      setState(() {
-                        _selectedCategory = 'spam';
-                      });
+                      onSelected('spam');
                     },
                   ),
                   const Divider(height: 0.5, thickness: 0.5, color: Color(0x1C000000)),
@@ -807,9 +963,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                     title: 'Recently Deleted',
                     isSelected: _selectedCategory == 'deleted',
                     onTap: () {
-                      setState(() {
-                        _selectedCategory = 'deleted';
-                      });
+                      onSelected('deleted');
                     },
                   ),
                   const Divider(height: 0.5, thickness: 0.5, color: Color(0x1C000000)),
@@ -833,9 +987,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                     title: 'Business',
                     isSelected: _selectedCategory == 'business',
                     onTap: () {
-                      setState(() {
-                        _selectedCategory = 'business';
-                      });
+                      onSelected('business');
                     },
                   ),
                   const Divider(height: 0.5, thickness: 0.5, color: Color(0x1C000000)),
@@ -846,9 +998,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                     title: 'Primary',
                     isSelected: _selectedCategory == 'primary',
                     onTap: () {
-                      setState(() {
-                        _selectedCategory = 'primary';
-                      });
+                      onSelected('primary');
                     },
                   ),
                   const Divider(height: 0.5, thickness: 0.5, color: Color(0x1C000000)),
@@ -983,9 +1133,9 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
             ],
           ),
           const SizedBox(height: 12),
-          const Text(
-            'Messages',
-            style: TextStyle(
+          Text(
+            _getCategoryTitle(),
+            style: const TextStyle(
               fontSize: 34,
               fontWeight: FontWeight.w800,
               color: Colors.black,
@@ -1116,24 +1266,55 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                   builder: (context, snapshot) {
                     final allConversations = snapshot.data ?? [];
                     final filteredConversations = allConversations.where((c) {
-                      // 1. Category filter
-                      if (_selectedCategory == 'business' && !_isBusinessConversation(c.peerDisplayName)) {
-                        return false;
+                      // 1. Soft-deleted check
+                      final isDeleted = _deletedConversationTimestamps.containsKey(c.id);
+                      if (_selectedCategory == 'deleted') {
+                        return isDeleted;
                       }
-                      if (_selectedCategory == 'primary' && _isBusinessConversation(c.peerDisplayName)) {
-                        return false;
+                      if (isDeleted) return false;
+
+                      // 2. Spam check
+                      final isSpam = _isSpamConversation(c);
+                      if (_selectedCategory == 'spam') {
+                        return isSpam;
                       }
-                      if (_selectedCategory == 'unknown' ||
-                          _selectedCategory == 'transactions' ||
-                          _selectedCategory == 'promotions' ||
-                          _selectedCategory == 'spam' ||
-                          _selectedCategory == 'deleted') {
-                        return false;
+                      if (isSpam) return false;
+
+                      // 3. Transactions check
+                      final isTx = _isTransactionConversation(c);
+                      if (_selectedCategory == 'transactions') {
+                        return isTx;
+                      }
+                      if (isTx) return false;
+
+                      // 4. Promotions check
+                      final isPromo = _isPromotionalConversation(c);
+                      if (_selectedCategory == 'promotions') {
+                        return isPromo;
+                      }
+                      if (isPromo) return false;
+
+                      // 5. Business check
+                      final isBiz = _isBusinessConversation(c.peerDisplayName);
+                      if (_selectedCategory == 'business') {
+                        return isBiz;
                       }
 
-                      // 2. Search query filter
-                      if (_searchQuery.isEmpty) return true;
-                      return c.peerDisplayName.toLowerCase().contains(_searchQuery.toLowerCase());
+                      // 6. Primary check
+                      if (_selectedCategory == 'primary') {
+                        return !isBiz;
+                      }
+
+                      // 7. Messages vs Unknown Senders check
+                      final isSaved = _savedContactPeerIds.contains(c.peerUserId);
+                      if (_selectedCategory == 'all') {
+                        return isSaved;
+                      }
+                      if (_selectedCategory == 'unknown') {
+                        return !isSaved;
+                      }
+
+                      return true;
                     }).toList();
 
                     // Sort pinned conversations to the top
@@ -1202,36 +1383,41 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                         final conv = filteredConversations[index];
                         final isSelected = _selectedConversationIds.contains(conv.id);
                         final isPinned = _pinnedConversationIds.contains(conv.id);
-                        return ConversationTile(
-                          conversation: conv,
-                          isSelectionMode: _isSelectionMode,
-                          isSelected: isSelected,
-                          isPinMode: _isPinMode,
-                          isPinned: isPinned,
-                          onPinTap: () => _togglePin(conv.id),
-                          onTap: () {
-                            if (_isSelectionMode) {
-                              setState(() {
-                                if (isSelected) {
-                                  _selectedConversationIds.remove(conv.id);
-                                } else {
-                                  _selectedConversationIds.add(conv.id);
-                                }
-                              });
-                            } else if (_isPinMode) {
-                              _togglePin(conv.id);
-                            } else {
-                              Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => ChatRoomScreen(
-                                    conversationId: conv.id,
-                                    peerName: conv.peerDisplayName,
-                                    db: widget.db,
-                                  ),
-                                ),
-                              );
-                            }
+                        return GestureDetector(
+                          onLongPress: () {
+                            _showConversationActions(context, conv);
                           },
+                          child: ConversationTile(
+                            conversation: conv,
+                            isSelectionMode: _isSelectionMode,
+                            isSelected: isSelected,
+                            isPinMode: _isPinMode,
+                            isPinned: isPinned,
+                            onPinTap: () => _togglePin(conv.id),
+                            onTap: () {
+                              if (_isSelectionMode) {
+                                setState(() {
+                                  if (isSelected) {
+                                    _selectedConversationIds.remove(conv.id);
+                                  } else {
+                                    _selectedConversationIds.add(conv.id);
+                                  }
+                                });
+                              } else if (_isPinMode) {
+                                _togglePin(conv.id);
+                              } else {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => ChatRoomScreen(
+                                      conversationId: conv.id,
+                                      peerName: conv.peerDisplayName,
+                                      db: widget.db,
+                                    ),
+                                  ),
+                                );
+                              }
+                            },
+                          ),
                         );
                       },
                     );
@@ -1251,6 +1437,129 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
         ),
       ),
     );
+  }
+
+  void _showConversationActions(BuildContext context, LocalConversation conv) {
+    final isDeleted = _deletedConversationTimestamps.containsKey(conv.id);
+    final isSpam = _spamConversationIds.contains(conv.id);
+    final isSaved = _savedContactPeerIds.contains(conv.peerUserId);
+
+    showCupertinoModalPopup(
+      context: context,
+      builder: (BuildContext context) => CupertinoActionSheet(
+        title: Text(conv.peerDisplayName),
+        message: Text(conv.peerEmail),
+        actions: [
+          if (isDeleted) ...[
+            CupertinoActionSheetAction(
+              onPressed: () async {
+                Navigator.pop(context);
+                setState(() {
+                  _deletedConversationTimestamps.remove(conv.id);
+                });
+                await _saveFilters();
+              },
+              child: const Text('Recover Conversation'),
+            ),
+            CupertinoActionSheetAction(
+              isDestructiveAction: true,
+              onPressed: () async {
+                Navigator.pop(context);
+                await widget.db.transaction(() async {
+                  await (widget.db.delete(widget.db.localMessages)
+                        ..where((m) => m.conversationId.equals(conv.id)))
+                      .go();
+                  await (widget.db.delete(widget.db.localConversations)
+                        ..where((c) => c.id.equals(conv.id)))
+                      .go();
+                });
+                setState(() {
+                  _deletedConversationTimestamps.remove(conv.id);
+                });
+                await _saveFilters();
+              },
+              child: const Text('Delete Permanently'),
+            ),
+          ] else ...[
+            CupertinoActionSheetAction(
+              onPressed: () async {
+                Navigator.pop(context);
+                await _togglePin(conv.id);
+              },
+              child: Text(_pinnedConversationIds.contains(conv.id) ? 'Unpin' : 'Pin'),
+            ),
+            CupertinoActionSheetAction(
+              onPressed: () async {
+                Navigator.pop(context);
+                setState(() {
+                  if (isSaved) {
+                    _savedContactPeerIds.remove(conv.peerUserId);
+                  } else {
+                    _savedContactPeerIds.add(conv.peerUserId);
+                  }
+                });
+                await _saveFilters();
+              },
+              child: Text(isSaved ? 'Remove from Contacts' : 'Add to Contacts'),
+            ),
+            CupertinoActionSheetAction(
+              onPressed: () async {
+                Navigator.pop(context);
+                setState(() {
+                  if (isSpam) {
+                    _spamConversationIds.remove(conv.id);
+                  } else {
+                    _spamConversationIds.add(conv.id);
+                  }
+                });
+                await _saveFilters();
+              },
+              child: Text(isSpam ? 'Mark as Not Spam' : 'Mark as Spam'),
+            ),
+            CupertinoActionSheetAction(
+              isDestructiveAction: true,
+              onPressed: () async {
+                Navigator.pop(context);
+                setState(() {
+                  _deletedConversationTimestamps[conv.id] = DateTime.now().toIso8601String();
+                });
+                await _saveFilters();
+              },
+              child: const Text('Move to Recently Deleted'),
+            ),
+          ]
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () {
+            Navigator.pop(context);
+          },
+          child: const Text('Cancel'),
+        ),
+      ),
+    );
+  }
+
+  String _getCategoryTitle() {
+    switch (_selectedCategory) {
+      case 'all':
+        return 'Messages';
+      case 'unknown':
+        return 'Unknown Senders';
+      case 'transactions':
+        return 'Transactions';
+      case 'promotions':
+        return 'Promotions';
+      case 'spam':
+        return 'Spam';
+      case 'deleted':
+        return 'Recently Deleted';
+      case 'business':
+        return 'Business';
+      case 'primary':
+        return 'Primary';
+      default:
+        return 'Messages';
+    }
   }
 }
 
