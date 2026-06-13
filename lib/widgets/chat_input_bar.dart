@@ -9,8 +9,9 @@ import '../services/sound_service.dart';
 
 class ChatInputBar extends StatefulWidget {
   final Function(String) onSend;
+  final String? placeholder;
 
-  const ChatInputBar({super.key, required this.onSend});
+  const ChatInputBar({super.key, required this.onSend, this.placeholder});
 
   @override
   State<ChatInputBar> createState() => _ChatInputBarState();
@@ -98,11 +99,11 @@ class _ChatInputBarState extends State<ChatInputBar> {
                         color: Colors.black,
                         fontSize: 16,
                       ),
-                      decoration: const InputDecoration(
-                        hintText: 'iMessage',
-                        hintStyle: TextStyle(color: Color(0xFFC7C7CC)),
+                      decoration: InputDecoration(
+                        hintText: widget.placeholder ?? 'iMessage',
+                        hintStyle: const TextStyle(color: Color(0xFFC7C7CC)),
                         border: InputBorder.none,
-                        contentPadding: EdgeInsets.symmetric(
+                        contentPadding: const EdgeInsets.symmetric(
                           horizontal: 16,
                           vertical: 8,
                         ),

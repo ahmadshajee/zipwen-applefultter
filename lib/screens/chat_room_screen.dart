@@ -5,8 +5,10 @@
 // ============================================================
 
 import 'dart:async';
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../database/app_database.dart';
@@ -354,65 +356,118 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       final showUnknownSender = !_isSaved && _conversation != null;
                       final extraCount = (widget.peerName == 'Saurabh' ? 1 : 0) + (showUnknownSender ? 1 : 0);
 
-                      return ListView.builder(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        itemCount: messages.length + extraCount,
-                        itemBuilder: (context, index) {
-                          int msgIndexOffset = 0;
-                          
-                          if (widget.peerName == 'Saurabh') {
-                            if (index == 0) {
-                              return _buildInviteBanner();
-                            }
-                            msgIndexOffset++;
-                          }
-                          
-                          if (showUnknownSender) {
-                            if (index == msgIndexOffset) {
-                              return _buildUnknownSenderBanner(_conversation!);
-                            }
-                            msgIndexOffset++;
-                          }
+                      final threadMessages = _replyingTo == null
+                          ? <LocalMessage>[]
+                          : messages.where((m) => m.id == _replyingTo!.id || m.parentMessageId == _replyingTo!.id).toList();
 
-                          if (index < msgIndexOffset) {
-                            return const SizedBox.shrink();
-                          }
-
-                          final msg = messages[index - msgIndexOffset];
-                          final parentMsg = msg.parentMessageId != null ? messageMap[msg.parentMessageId] : null;
-                          return MessageBubble(
-                            message: msg,
-                            parentMessage: parentMsg,
-                            onReply: () {
-                              setState(() {
-                                _replyingTo = msg;
-                              });
-                            },
-                            onParentMessageTap: msg.parentMessageId == null ? null : () {
-                              final parentIndex = messages.indexWhere((m) => m.id == msg.parentMessageId);
-                              if (parentIndex != -1) {
-                                final targetIndex = parentIndex + msgIndexOffset;
-                                final offset = targetIndex * 75.0;
-                                _scrollController.animateTo(
-                                  offset.clamp(0.0, _scrollController.position.maxScrollExtent),
-                                  duration: const Duration(milliseconds: 300),
-                                  curve: Curves.easeInOut,
-                                );
+                      return Stack(
+                        children: [
+                          ListView.builder(
+                            controller: _scrollController,
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            itemCount: messages.length + extraCount,
+                            itemBuilder: (context, index) {
+                              int msgIndexOffset = 0;
+                              
+                              if (widget.peerName == 'Saurabh') {
+                                if (index == 0) {
+                                  return _buildInviteBanner();
+                                }
+                                msgIndexOffset++;
                               }
+                              
+                              if (showUnknownSender) {
+                                if (index == msgIndexOffset) {
+                                  return _buildUnknownSenderBanner(_conversation!);
+                                }
+                                msgIndexOffset++;
+                              }
+
+                              if (index < msgIndexOffset) {
+                                return const SizedBox.shrink();
+                              }
+
+                              final msg = messages[index - msgIndexOffset];
+                              final parentMsg = msg.parentMessageId != null ? messageMap[msg.parentMessageId] : null;
+                              return MessageBubble(
+                                message: msg,
+                                parentMessage: parentMsg,
+                                onReply: () {
+                                  HapticFeedback.selectionClick();
+                                  setState(() {
+                                    _replyingTo = msg;
+                                  });
+                                },
+                                onParentMessageTap: msg.parentMessageId == null ? null : () {
+                                  final parentIndex = messages.indexWhere((m) => m.id == msg.parentMessageId);
+                                  if (parentIndex != -1) {
+                                    final targetIndex = parentIndex + msgIndexOffset;
+                                    final offset = targetIndex * 75.0;
+                                    _scrollController.animateTo(
+                                      offset.clamp(0.0, _scrollController.position.maxScrollExtent),
+                                      duration: const Duration(milliseconds: 300),
+                                      curve: Curves.easeInOut,
+                                    );
+                                  }
+                                },
+                              );
                             },
-                          );
-                        },
+                          ),
+                          
+                          if (_replyingTo != null) ...[
+                            Positioned.fill(
+                              child: GestureDetector(
+                                onTap: () {
+                                  setState(() {
+                                    _replyingTo = null;
+                                  });
+                                },
+                                child: BackdropFilter(
+                                  filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                                  child: Container(
+                                    color: Colors.black.withValues(alpha: 0.35),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              child: IgnorePointer(
+                                ignoring: false,
+                                child: ListView.builder(
+                                  shrinkWrap: true,
+                                  physics: const ClampingScrollPhysics(),
+                                  padding: const EdgeInsets.only(bottom: 8, top: 40),
+                                  itemCount: threadMessages.length,
+                                  itemBuilder: (context, index) {
+                                    final msg = threadMessages[index];
+                                    return MessageBubble(
+                                      key: ValueKey('thread_${msg.id}'),
+                                      message: msg,
+                                      parentMessage: null,
+                                      onReply: null,
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       );
                     },
                   ),
                 ),
 
                 // Reply preview banner
-                _buildReplyPreview(),
+                if (_replyingTo == null) _buildReplyPreview(),
 
                 // Input bar
-                ChatInputBar(onSend: _handleSend),
+                ChatInputBar(
+                  onSend: _handleSend,
+                  placeholder: _replyingTo != null ? 'Reply' : 'iMessage',
+                ),
               ],
             ),
     );
