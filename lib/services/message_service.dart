@@ -225,7 +225,7 @@ class MessageService {
       );
       // Trigger local notification if app is in background or this conversation is not active
       final lifecycleState = WidgetsBinding.instance.lifecycleState;
-      final isAppInBackground = lifecycleState != null && 
+      final isAppInBackground = lifecycleState == null || 
           lifecycleState != AppLifecycleState.resumed;
       final isCurrentChatActive = ChatRoomScreen.activeConversationId == conversationId;
 
